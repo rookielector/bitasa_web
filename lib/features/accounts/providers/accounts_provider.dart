@@ -10,7 +10,6 @@ final accountsRepositoryProvider = Provider((ref) => AccountsRepository());
 // --- NOTIFIER PARA LA GESTIÓN DE CUENTAS ---
 // Usamos un AsyncNotifier para manejar estados de carga, error y datos de forma automática.
 class AccountsNotifier extends AsyncNotifier<List<FinancialAccount>> {
-  
   // Método build: Se ejecuta al iniciar el provider. Carga la lista inicial.
   @override
   Future<List<FinancialAccount>> build() async {
@@ -58,7 +57,8 @@ class AccountsNotifier extends AsyncNotifier<List<FinancialAccount>> {
 
 // --- PROVIDER PRINCIPAL DE CUENTAS ---
 // La UI observará este provider para obtener la lista y llamar a sus métodos.
-final accountsProvider = AsyncNotifierProvider<AccountsNotifier, List<FinancialAccount>>(() {
+final accountsProvider =
+    AsyncNotifierProvider<AccountsNotifier, List<FinancialAccount>>(() {
   return AccountsNotifier();
 });
 
@@ -69,9 +69,7 @@ final defaultAccountProvider = Provider<FinancialAccount?>((ref) {
   return accountsAsync.valueOrNull?.where((acc) => acc.isDefault).firstOrNull;
 });
 
-// --- NUEVO PROVIDER PARA LA LISTA DE BANCOS ---
-// Un FutureProvider que llama al repositorio para obtener la lista de bancos.
-// La UI observará este provider para mostrar el estado de carga y la lista.
-final bankListProvider = FutureProvider<List<String>>((ref) {
-  return ref.watch(accountsRepositoryProvider).getBankList();
+// La lista local se emite antes de consultar Firebase para permitir trabajar offline.
+final bankListProvider = StreamProvider<List<String>>((ref) {
+  return ref.watch(accountsRepositoryProvider).getBankListStream();
 });

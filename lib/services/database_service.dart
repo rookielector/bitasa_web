@@ -1,8 +1,6 @@
 // lib/services/database_service.dart
 
-import 'package:sembast/sembast.dart';
 import 'package:sembast_web/sembast_web.dart';
-import 'package:flutter/foundation.dart' show kIsWeb;
 
 class DatabaseService {
   DatabaseService._internal();
@@ -30,6 +28,9 @@ class DatabaseService {
 
   // Store para las tasas de cambio (ya existía).
   final ratesStore = stringMapStoreFactory.store('exchange_rates');
+
+  // Store para la lista de instituciones financieras.
+  final banksStore = stringMapStoreFactory.store('financial_institutions');
 
   // Store para los cálculos guardados (Datos de Pago).
   // Usará un 'int' como clave autoincremental.

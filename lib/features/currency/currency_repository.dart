@@ -1,5 +1,6 @@
 // lib/features/currency/currency_repository.dart
 
+import 'package:flutter/foundation.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:bitasa_web/features/currency/exchange_rate.dart';
 import 'package:bitasa_web/features/currency/rate_info.dart'; // Importamos nuestro nuevo modelo
@@ -7,10 +8,14 @@ import 'package:bitasa_web/services/database_service.dart';
 import 'package:sembast/sembast.dart' as sembast;
 
 class CurrencyRepository {
+  static const _requestTimeout = Duration(seconds: 4);
+  static const _initialRetryDelay = Duration(seconds: 5);
+  static const _maxRetryDelay = Duration(seconds: 30);
+
   final FirebaseFirestore _db = FirebaseFirestore.instance;
   final DatabaseService _dbService = DatabaseService();
 
-    // --- NUEVO MÉTODO INTELIGENTE ---
+  // --- NUEVO MÉTODO INTELIGENTE ---
   // Este método se convertirá en el punto de entrada principal para la calculadora.
   Stream<RateInfo> getDefaultRateInfoStream() async* {
     final db = await _dbService.database;
@@ -25,34 +30,89 @@ class CurrencyRepository {
     if (defaultRateLocal != null) {
       futureRateLocal = await _findFutureRateInCache(defaultRateLocal.date);
       // Emitimos lo que encontramos en la caché inmediatamente.
-      yield RateInfo(defaultRate: defaultRateLocal, futureRate: futureRateLocal);
+      yield RateInfo(
+          defaultRate: defaultRateLocal, futureRate: futureRateLocal);
     }
 
     // 2. BUSCAR EN LA RED (FIREBASE) PARA ACTUALIZAR
-    try {
-      final freshRates = await _fetchAllRecentRatesFromFirestore();
+    var retryDelay = _initialRetryDelay;
+    while (true) {
+      List<ExchangeRate> freshRates;
+      try {
+        freshRates =
+            await _fetchAllRecentRatesFromFirestore().timeout(_requestTimeout);
+      } catch (e) {
+        debugPrint("No se pudieron obtener datos frescos de Firebase: $e");
+        if (defaultRateLocal == null) {
+          throw StateError(
+            'No hay tasas guardadas en este dispositivo. Conéctate para '
+            'descargar los datos y luego podrás usar la aplicación sin conexión.',
+          );
+        }
+        await Future<void>.delayed(retryDelay);
+        retryDelay = Duration(
+          seconds: (retryDelay.inSeconds * 2).clamp(
+            _initialRetryDelay.inSeconds,
+            _maxRetryDelay.inSeconds,
+          ),
+        );
+        continue;
+      }
+
       if (freshRates.isNotEmpty) {
-        // Guardamos todas las tasas nuevas en Sembast.
         await db.transaction((txn) async {
           for (final rate in freshRates) {
-            await store.record(rate.date.toIso8601String()).put(txn, rate.toMap());
+            await store
+                .record(rate.date.toIso8601String())
+                .put(txn, rate.toMap());
           }
         });
 
-        // Ahora, con los datos actualizados, volvemos a buscar la tasa por defecto y futura.
         final defaultRateFresh = _findDefaultRateInList(now, freshRates);
         ExchangeRate? futureRateFresh;
         if (defaultRateFresh != null) {
-          futureRateFresh = _findFutureRateInList(defaultRateFresh.date, freshRates);
-          // Emitimos el RateInfo actualizado con los datos de la red.
-          yield RateInfo(defaultRate: defaultRateFresh, futureRate: futureRateFresh);
+          futureRateFresh =
+              _findFutureRateInList(defaultRateFresh.date, freshRates);
+          yield RateInfo(
+              defaultRate: defaultRateFresh, futureRate: futureRateFresh);
         }
+      } else if (defaultRateLocal == null) {
+        throw StateError('Firebase no tiene tasas disponibles para mostrar.');
       }
-    } catch (e) {
-      print("No se pudieron obtener datos frescos de Firebase: $e");
-      if (defaultRateLocal == null) {
-        throw Exception('Error de red y sin datos en caché.');
+
+      try {
+        await for (final snapshot in _recentRatesQuery().snapshots()) {
+          if (snapshot.docs.isEmpty) continue;
+          final updatedRates = snapshot.docs
+              .map((doc) => ExchangeRate.fromFirestore(doc))
+              .toList();
+          await db.transaction((txn) async {
+            for (final rate in updatedRates) {
+              await store
+                  .record(rate.date.toIso8601String())
+                  .put(txn, rate.toMap());
+            }
+          });
+          final updatedDefault = _findDefaultRateInList(now, updatedRates);
+          if (updatedDefault != null) {
+            yield RateInfo(
+              defaultRate: updatedDefault,
+              futureRate:
+                  _findFutureRateInList(updatedDefault.date, updatedRates),
+            );
+          }
+        }
+      } catch (e) {
+        debugPrint('Se interrumpió la sincronización de tasas: $e');
       }
+
+      await Future<void>.delayed(retryDelay);
+      retryDelay = Duration(
+        seconds: (retryDelay.inSeconds * 2).clamp(
+          _initialRetryDelay.inSeconds,
+          _maxRetryDelay.inSeconds,
+        ),
+      );
     }
   }
 
@@ -62,7 +122,8 @@ class CurrencyRepository {
     final db = await _dbService.database;
     final store = _dbService.ratesStore;
     final finder = sembast.Finder(
-      filter: sembast.Filter.lessThanOrEquals('date', fromDate.toIso8601String()),
+      filter:
+          sembast.Filter.lessThanOrEquals('date', fromDate.toIso8601String()),
       sortOrders: [sembast.SortOrder('date', false)],
       limit: 1,
     );
@@ -83,22 +144,29 @@ class CurrencyRepository {
   }
 
   Future<List<ExchangeRate>> _fetchAllRecentRatesFromFirestore() async {
-    final startDate = DateTime.now().subtract(const Duration(days: 7)); // Buscamos en la última semana
-    final query = _db
-        .collection('exchange_rates')
-        .where('date', isGreaterThanOrEqualTo: Timestamp.fromDate(startDate))
-        .orderBy('date', descending: true);
-    final snapshot = await query.get();
+    final snapshot = await _recentRatesQuery().get();
     return snapshot.docs.map((doc) => ExchangeRate.fromFirestore(doc)).toList();
   }
 
-  ExchangeRate? _findDefaultRateInList(DateTime fromDate, List<ExchangeRate> rates) {
-    // Ordenamos por si acaso
-    rates.sort((a, b) => b.date.compareTo(a.date));
-    return rates.firstWhere((rate) => !rate.date.isAfter(fromDate), orElse: () => rates.last);
+  Query<Map<String, dynamic>> _recentRatesQuery() {
+    final startDate = DateTime.now()
+        .subtract(const Duration(days: 7)); // Buscamos en la última semana
+    return _db
+        .collection('exchange_rates')
+        .where('date', isGreaterThanOrEqualTo: Timestamp.fromDate(startDate))
+        .orderBy('date', descending: true);
   }
 
-  ExchangeRate? _findFutureRateInList(DateTime afterDate, List<ExchangeRate> rates) {
+  ExchangeRate? _findDefaultRateInList(
+      DateTime fromDate, List<ExchangeRate> rates) {
+    // Ordenamos por si acaso
+    rates.sort((a, b) => b.date.compareTo(a.date));
+    return rates.firstWhere((rate) => !rate.date.isAfter(fromDate),
+        orElse: () => rates.last);
+  }
+
+  ExchangeRate? _findFutureRateInList(
+      DateTime afterDate, List<ExchangeRate> rates) {
     rates.sort((a, b) => a.date.compareTo(b.date));
     try {
       return rates.firstWhere((rate) => rate.date.isAfter(afterDate));
@@ -108,7 +176,7 @@ class CurrencyRepository {
   }
 
   // --- MÉTODO PARA LA PANTALLA DE LA CALCULADORA (sin cambios) ---
-  Stream<Map<String, double>> getRatesForDateStream(DateTime date) async* {
+  Stream<ExchangeRate> getRatesForDateStream(DateTime date) async* {
     final db = await _dbService.database;
     final store = _dbService.ratesStore;
 
@@ -118,23 +186,43 @@ class CurrencyRepository {
       limit: 1,
     );
     final localRecord = await store.findFirst(db, finder: finder);
-    
+
     if (localRecord != null) {
       final rate = ExchangeRate.fromMap(localRecord.value);
-      yield {'USD': rate.usdRate, 'EUR': rate.eurRate, 'VES': 1.0};
+      yield rate;
     }
 
-    try {
-      final freshRate = await _fetchRateFromFirestore(date);
-      
-      await store.record(freshRate.date.toIso8601String()).put(db, freshRate.toMap());
-
-      yield {'USD': freshRate.usdRate, 'EUR': freshRate.eurRate, 'VES': 1.0};
-    } catch (e) {
-      print("No se pudieron obtener datos de Firebase para la fecha seleccionada: $e");
-      if (localRecord == null) {
-        throw Exception('Error de red y sin datos en caché para la fecha seleccionada.');
+    var retryDelay = _initialRetryDelay;
+    while (true) {
+      ExchangeRate freshRate;
+      try {
+        freshRate =
+            await _fetchRateFromFirestore(date).timeout(_requestTimeout);
+      } catch (e) {
+        debugPrint(
+            "No se pudieron obtener datos de Firebase para la fecha seleccionada: $e");
+        if (localRecord == null) {
+          throw StateError(
+            'No hay una tasa guardada para la fecha seleccionada. '
+            'Conéctate para descargarla.',
+          );
+        }
+        await Future<void>.delayed(retryDelay);
+        retryDelay = Duration(
+          seconds: (retryDelay.inSeconds * 2).clamp(
+            _initialRetryDelay.inSeconds,
+            _maxRetryDelay.inSeconds,
+          ),
+        );
+        continue;
       }
+
+      await store
+          .record(freshRate.date.toIso8601String())
+          .put(db, freshRate.toMap());
+
+      yield freshRate;
+      return;
     }
   }
 
@@ -143,44 +231,57 @@ class CurrencyRepository {
     final db = await _dbService.database;
     final store = _dbService.ratesStore;
 
-    final finder = sembast.Finder(sortOrders: [sembast.SortOrder('date', false)]);
+    final finder =
+        sembast.Finder(sortOrders: [sembast.SortOrder('date', false)]);
     final localRecords = await store.find(db, finder: finder);
-    
+
     if (localRecords.isNotEmpty) {
-      final rates = localRecords.map((record) => ExchangeRate.fromMap(record.value)).toList();
+      final rates = localRecords
+          .map((record) => ExchangeRate.fromMap(record.value))
+          .toList();
       yield rates;
     }
 
-    try {
-      final query = _db
-          .collection('exchange_rates')
-          .orderBy('date', descending: true);
-          
-      final snapshot = await query.get();
+    var retryDelay = _initialRetryDelay;
+    while (true) {
+      List<ExchangeRate> freshRates;
+      try {
+        final snapshot = await _db
+            .collection('exchange_rates')
+            .orderBy('date', descending: true)
+            .get()
+            .timeout(_requestTimeout);
+        freshRates = snapshot.docs.map(ExchangeRate.fromFirestore).toList();
+      } catch (e) {
+        debugPrint("No se pudieron obtener datos históricos de Firebase: $e");
+        if (localRecords.isEmpty) {
+          throw StateError(
+            'No hay datos históricos guardados en este dispositivo. '
+            'Conéctate para descargarlos.',
+          );
+        }
+        await Future<void>.delayed(retryDelay);
+        retryDelay = Duration(
+          seconds: (retryDelay.inSeconds * 2).clamp(
+            _initialRetryDelay.inSeconds,
+            _maxRetryDelay.inSeconds,
+          ),
+        );
+        continue;
+      }
 
-      if (snapshot.docs.isNotEmpty) {
-        final List<ExchangeRate> freshRates = [];
-        
+      if (freshRates.isNotEmpty) {
         await db.transaction((txn) async {
-          // --- LÍNEA CORREGIDA ---
-          // Llamamos al método 'delete' sobre el store pasándole la transacción.
-          // Sin un 'finder', esto elimina todos los registros del store.
           await store.delete(txn);
-
-          for (final doc in snapshot.docs) {
-            final rate = ExchangeRate.fromFirestore(doc);
-            freshRates.add(rate);
-            await store.record(rate.date.toIso8601String()).put(txn, rate.toMap());
+          for (final rate in freshRates) {
+            await store
+                .record(rate.date.toIso8601String())
+                .put(txn, rate.toMap());
           }
         });
-
         yield freshRates;
       }
-    } catch (e) {
-      print("No se pudieron obtener datos históricos de Firebase: $e");
-      if (localRecords.isEmpty) {
-        throw Exception('Error de red y sin datos históricos en caché.');
-      }
+      return;
     }
   }
 
@@ -205,11 +306,12 @@ class CurrencyRepository {
           .limit(1);
       snapshot = await query.get();
     }
-    
+
     if (snapshot.docs.isEmpty) {
-      throw Exception('No se encontraron tasas para la fecha solicitada ni anteriores.');
+      throw Exception(
+          'No se encontraron tasas para la fecha solicitada ni anteriores.');
     }
-    
+
     return ExchangeRate.fromFirestore(snapshot.docs.first);
   }
 }

@@ -94,8 +94,24 @@ class _CalculatorViewState extends ConsumerState<CalculatorView> {
   }
 
   // MODIFICADO 1/3: Lógica de Guardado
+  DateTime? _effectiveRateDate(CalculatorState calcState) {
+    final selection = ref.read(ratesProvider).valueOrNull;
+    if (selection != null &&
+        DateUtils.isSameDay(selection.requestedDate, calcState.selectedDate)) {
+      return selection.rate.date;
+    }
+    return null;
+  }
+
   void _saveCurrentCalculation({String? subject}) {
     final calcState = ref.read(calculatorProvider);
+    final rateDate = _effectiveRateDate(calcState);
+    if (rateDate == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Espera a que se cargue la tasa seleccionada.')),
+      );
+      return;
+    }
     final rates = ref.read(roundedRatesProvider);
     final convertedAmountString = ref.read(convertedAmountProvider).replaceAll('.', '').replaceAll(',', '.');
 
@@ -116,7 +132,7 @@ class _CalculatorViewState extends ConsumerState<CalculatorView> {
       sourceCurrencyId: calcState.sourceCurrencyId,
       targetAmount: double.tryParse(convertedAmountString) ?? 0.0,
       targetCurrencyId: calcState.targetCurrencyId,
-      rateDate: calcState.selectedDate,
+      rateDate: rateDate,
       exchangeRate: referenceRateValue, // Guardamos la tasa de referencia
       subject: subject,
       // Guardamos los nuevos campos explícitos
@@ -194,6 +210,15 @@ class _CalculatorViewState extends ConsumerState<CalculatorView> {
       paymentData = paymentFromList;
     } else {
       final calcState = ref.read(calculatorProvider);
+      final rateDate = _effectiveRateDate(calcState);
+      if (rateDate == null) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Espera a que se cargue la tasa seleccionada.')),
+          );
+        }
+        return;
+      }
       final rates = ref.read(roundedRatesProvider);
       final displayRate = (rates[calcState.targetCurrencyId] ?? 0.0) > 0
           ? (rates[calcState.sourceCurrencyId] ?? 0.0) / (rates[calcState.targetCurrencyId] ?? 1.0)
@@ -206,7 +231,7 @@ class _CalculatorViewState extends ConsumerState<CalculatorView> {
         sourceCurrencyId: calcState.sourceCurrencyId,
         targetAmount: double.tryParse(convertedAmountString) ?? 0.0,
         targetCurrencyId: calcState.targetCurrencyId,
-        rateDate: calcState.selectedDate,
+        rateDate: rateDate,
         exchangeRate: displayRate,
       );
     }
@@ -536,13 +561,23 @@ class _CalculatorViewState extends ConsumerState<CalculatorView> {
   Widget _buildRateInfoSection({ required DateTime currentDate }) {
     final defaultRate = ref.watch(defaultRateProvider);
     final futureRate = ref.watch(futureRateProvider);
+    final rateSelection = ref.watch(ratesProvider).valueOrNull;
+    final selectionForCurrentDate = rateSelection != null &&
+            DateUtils.isSameDay(rateSelection.requestedDate, currentDate)
+        ? rateSelection
+        : null;
+    final effectiveRateDate =
+        selectionForCurrentDate?.rate.date ?? currentDate;
+    final missingSelectedDateRate = selectionForCurrentDate != null &&
+        !selectionForCurrentDate.hasRateForRequestedDate;
     
     final activeRateString = ref.watch(activeReferenceRateProvider);
 
     final isUsingFutureRate = futureRate != null &&
         DateUtils.isSameDay(futureRate.date, currentDate);
 
-    final formattedDate = DateFormat.yMMMMEEEEd('es_ES').format(currentDate);
+    final formattedDate = DateFormat.yMMMMEEEEd('es_ES').format(effectiveRateDate);
+    final formattedSelectedDate = DateFormat.yMMMMEEEEd('es_ES').format(currentDate);
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 24.0),
@@ -580,6 +615,19 @@ class _CalculatorViewState extends ConsumerState<CalculatorView> {
               ),
             ),
           ),
+          if (missingSelectedDateRate)
+            Padding(
+              padding: const EdgeInsets.only(top: 8.0),
+              child: Text(
+                'No hay tasa de cambio del BCV para $formattedSelectedDate. '
+                'Se utiliza la última tasa disponible del $formattedDate.',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: Theme.of(context).colorScheme.secondary,
+                  fontSize: 13,
+                ),
+              ),
+            ),
           const SizedBox(height: 12),
           if (futureRate != null && defaultRate != null)
             ElevatedButton(

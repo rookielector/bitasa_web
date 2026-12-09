@@ -80,6 +80,19 @@ class CalculatorNotifier extends StateNotifier<CalculatorState> {
 
 // --- PROVIDERS PRINCIPALES (SIN CAMBIOS) ---
 
+class RateSelection {
+  final DateTime requestedDate;
+  final ExchangeRate rate;
+
+  const RateSelection({
+    required this.requestedDate,
+    required this.rate,
+  });
+
+  bool get hasRateForRequestedDate =>
+      DateUtils.isSameDay(requestedDate, rate.date);
+}
+
 final currencyRepositoryProvider = Provider((ref) => CurrencyRepository());
 
 final rateInfoProvider = StreamProvider<RateInfo>((ref) {
@@ -102,14 +115,14 @@ final calculatorProvider = StateNotifierProvider<CalculatorNotifier, CalculatorS
   return notifier;
 });
 
-final ratesProvider = StreamProvider<Map<String, double>>((ref) async* {
+final ratesProvider = StreamProvider<RateSelection?>((ref) async* {
   final selectedDate = ref.watch(calculatorProvider.select((state) => state.selectedDate));
   final rateInfoAsync = ref.watch(rateInfoProvider);
 
   final rateInfo = rateInfoAsync.valueOrNull;
 
   if (rateInfo == null) {
-    yield {};
+    yield null;
     return;
   }
   
@@ -118,9 +131,12 @@ final ratesProvider = StreamProvider<Map<String, double>>((ref) async* {
 
   if (isDefaultDate || isFutureDate) {
     final rate = isFutureDate ? rateInfo.futureRate! : rateInfo.defaultRate;
-    yield {'USD': rate.usdRate, 'EUR': rate.eurRate, 'VES': 1.0};
+    yield RateSelection(requestedDate: selectedDate, rate: rate);
   } else {
-    yield* ref.watch(currencyRepositoryProvider).getRatesForDateStream(selectedDate);
+    yield* ref
+        .watch(currencyRepositoryProvider)
+        .getRatesForDateStream(selectedDate)
+        .map((rate) => RateSelection(requestedDate: selectedDate, rate: rate));
   }
 });
 
@@ -136,7 +152,15 @@ final futureRateProvider = Provider<ExchangeRate?>((ref) {
 // --- PROVIDERS DERIVADOS ---
 final roundedRatesProvider = Provider<Map<String, double>>((ref) {
   return ref.watch(ratesProvider).maybeWhen(
-    data: (rates) => rates.map((key, value) => MapEntry(key, (value * 100).round() / 100)),
+    data: (selection) {
+      if (selection == null) return {};
+      final rate = selection.rate;
+      return {
+        'USD': (rate.usdRate * 100).round() / 100,
+        'EUR': (rate.eurRate * 100).round() / 100,
+        'VES': 1.0,
+      };
+    },
     orElse: () => {},
   );
 });
